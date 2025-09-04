@@ -1,564 +1,409 @@
 #!/usr/bin/env python3
-# src/Custom/api_openai.py
 """
 Production-Ready FastAPI server for Gold Trading Assistant using OpenAI API
-Professional-grade trading recommendations with enhanced security and monitoring
+- CORS configured for Streamlit Cloud (https://aitradingbot.streamlit.app) by default
+- Optional Bearer auth via API_SECRET_KEY
+- /trading/text-analysis  : text-only analysis
+- /trading/chart-upload   : single image + text analysis (UI calls once per image)
+- /health                 : quick status with uptime and OpenAI connectivity probe
 """
 
-from fastapi import FastAPI, HTTPException, File, UploadFile, Form, Depends, status
+from __future__ import annotations
+
+import base64
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import List, Optional, Literal
+
+from fastapi import (
+    FastAPI, HTTPException, File, UploadFile, Form, Depends, status
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional, List
-import base64
-import os
-import logging
-import time
-from datetime import datetime
-import hashlib
-import hmac
-from contextlib import asynccontextmanager
-from PIL import Image
-from dotenv import load_dotenv
-from openai import OpenAI
-import uvicorn
-import numpy as np
+from pydantic import BaseModel, Field
 
-from system_prompt import System_prompt_2
+# OpenAI SDK (>=1.0)
+try:
+    from openai import OpenAI  # pip install openai
+except Exception as e:
+    OpenAI = None  # We'll raise in startup if used without package
 
-# Load environment variables
-load_dotenv()
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('trading_api.log'),
-        logging.StreamHandler()
-    ]
+# ------------------------------------------------------------------------------
+# App & Config
+# ------------------------------------------------------------------------------
+APP_NAME = "Gold Trading API"
+APP_VERSION = "1.0.0"
+
+ALLOWED_ORIGINS = os.getenv(
+    "ALLOWED_ORIGINS",
+    "https://aitradingbot.streamlit.app,http://localhost:8501"
+).split(",")
+
+ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "*").split(",")
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+MODEL_NAME = os.getenv("MODEL_NAME", "gpt-4o-mini")
+
+API_SECRET_KEY = os.getenv("API_SECRET_KEY")  # if set → require Bearer token
+ENVIRONMENT = os.getenv("ENVIRONMENT", "production")
+LOG_LEVEL = os.getenv("LOG_LEVEL", "info")
+
+# Greeting fallback for very short prompts if backend validation is strict elsewhere
+GREET_EN = (
+    "Hi 👋 I’m Honest EGY Trader. "
+    "Want a quick gold outlook, a chart read, or a full trade plan (entry/stop/targets)?"
 )
-logger = logging.getLogger(__name__)
+GREET_AR = (
+    "أهلاً 👋 أنا Honest EGY Trader. "
+    "تحب نظرة سريعة على الذهب، قراءة الشارت، أو خطة صفقة (دخول/وقف/أهداف)؟"
+)
 
-# Security
-security = HTTPBearer(auto_error=False)
-API_SECRET_KEY = os.getenv("API_SECRET_KEY", "your-secret-key-change-in-production")
 
-# System prompt for gold trading
-GOLD_TRADING_SYSTEM_PROMPT = System_prompt_2
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Application startup and shutdown events"""
-    logger.info("Starting Gold Trading API with OpenAI...")
-    
-    # Initialize OpenAI client
-    try:
-        global client
-        client = OpenAI(
-            api_key=os.getenv("OPENAI_API_KEY")
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def is_arabic(text: str) -> bool:
+    return bool(re.search(r"[\u0600-\u06FF]", text or ""))
+
+
+# ------------------------------------------------------------------------------
+# Security (optional)
+# ------------------------------------------------------------------------------
+bearer = HTTPBearer(auto_error=False)
+
+def require_auth(credentials: HTTPAuthorizationCredentials = Depends(bearer)) -> None:
+    """If API_SECRET_KEY is set, enforce 'Authorization: Bearer <key>'."""
+    if not API_SECRET_KEY:
+        return
+    token = (credentials.credentials if credentials else None)
+    if token != API_SECRET_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key",
         )
-        
-        # Test connection
-        test_response = client.chat.completions.create(
-            model=os.getenv("MODEL_NAME", "gpt-4o-mini"),
-            messages=[{"role": "user", "content": "test"}],
-            max_tokens=5
-        )
-        logger.info("OpenAI client initialized successfully")
-        
-    except Exception as e:
-        logger.error(f"Failed to initialize OpenAI client: {e}")
-        raise
-    
-    yield
-    
-    logger.info("Shutting down Gold Trading API...")
 
-# Initialize FastAPI app
-app = FastAPI(
-    title="Gold Trading Assistant API",
-    description="Professional-grade API for gold trading analysis and recommendations using OpenAI",
-    version="2.0.0",
-    lifespan=lifespan,
-    docs_url="/docs" if os.getenv("ENVIRONMENT") != "production" else None,
-    redoc_url="/redoc" if os.getenv("ENVIRONMENT") != "production" else None
-)
 
-# Security Middleware
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["*"])  # Configure for production
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=os.getenv("ALLOWED_ORIGINS", "*").split(","),
-    allow_credentials=True,
-    allow_methods=["GET", "POST"],
-    allow_headers=["*"],
-)
-
-# Rate limiting storage (in production use Redis)
-rate_limit_storage = {}
-
-# Pydantic models
-class BaseRequest(BaseModel):
-    max_tokens: Optional[int] = Field(default=1500, ge=100, le=4000)
-    model: Optional[str] = Field(default="gpt-4o-mini")
-    store: Optional[bool] = Field(default=False)
-    
-    @field_validator('max_tokens')
-    def validate_max_tokens(cls, v):
-        return min(v, 4000)  # Cap at 4000 tokens
-
-class TextAnalysisRequest(BaseRequest):
-    prompt: str = Field(..., min_length=5, max_length=2000)
-    analysis_type: Optional[str] = Field(default="general", pattern="^(general|technical|news|risk|pattern)$")
-
-class ChartAnalysisRequest(BaseRequest):
-    prompt: str = Field(..., min_length=5, max_length=2000)
-    image_url: Optional[str] = Field(default=None)
-
-class NewsAnalysisRequest(BaseRequest):
-    news_headline: str = Field(..., min_length=10, max_length=500)
-    market_context: Optional[str] = Field(default=None, max_length=1000)
-
+# ------------------------------------------------------------------------------
+# Pydantic Models
+# ------------------------------------------------------------------------------
 class TradingResponse(BaseModel):
     success: bool
     response: str
-    analysis_type: str
-    timestamp: str
-    confidence_score: Optional[int] = Field(default=None, ge=0, le=100)
-    trade_ideas: Optional[List[dict]] = None
+    analysis_type: Optional[str] = "general"
+    timestamp: str = Field(default_factory=now_iso)
+    confidence_score: Optional[float] = None
+    trade_ideas: Optional[List[dict]] = []
     error: Optional[str] = None
 
-class HealthResponse(BaseModel):
-    status: str
-    timestamp: str
-    api_connection: str
-    uptime: Optional[str] = None
 
-# Security functions
-def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Verify API key for production use"""
-    if os.getenv("ENVIRONMENT") == "production":
-        if not credentials or credentials.credentials != API_SECRET_KEY:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid API key"
-            )
-    return True
+class TextAnalysisRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)  # allow short greetings; UI also handles 422 gracefully
+    analysis_type: Optional[str] = "general"
+    max_tokens: Optional[int] = 1500
+    model: Optional[str] = MODEL_NAME
+    store: Optional[bool] = True
 
-def check_rate_limit(client_ip: str) -> bool:
-    """Simple rate limiting (use Redis in production)"""
-    current_time = time.time()
-    if client_ip not in rate_limit_storage:
-        rate_limit_storage[client_ip] = []
-    
-    # Remove old requests (older than 1 hour)
-    rate_limit_storage[client_ip] = [
-        timestamp for timestamp in rate_limit_storage[client_ip]
-        if current_time - timestamp < 3600
-    ]
-    
-    # Check if under limit (100 requests per hour)
-    if len(rate_limit_storage[client_ip]) >= 100:
-        return False
-    
-    rate_limit_storage[client_ip].append(current_time)
-    return True
 
-# Helper function to encode image
-def encode_image_to_base64(image_data: bytes, content_type: str) -> str:
-    """Encode image data to base64 URL format"""
-    base64_image = base64.b64encode(image_data).decode('utf-8')
-    return f"data:{content_type};base64,{base64_image}"
+# ------------------------------------------------------------------------------
+# App init
+# ------------------------------------------------------------------------------
+app = FastAPI(title=APP_NAME, version=APP_VERSION)
 
-# Core functions
-def get_gold_trading_analysis(prompt: str, image_url: str = None, max_tokens: int = 1500, model: str = "gpt-4o-mini", store: bool = False) -> dict:
-    """Enhanced trading analysis with structured output using OpenAI"""
+# Trusted hosts (optional but good hygiene)
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=ALLOWED_HOSTS  # e.g. "your-api.onrender.com,localhost"
+)
+
+# CORS for Streamlit Cloud + localhost preview
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in ALLOWED_ORIGINS if o.strip()],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+client: Optional[OpenAI] = None
+
+
+# ------------------------------------------------------------------------------
+# Utilities
+# ------------------------------------------------------------------------------
+def build_messages(system_prompt: Optional[str], user_text: str) -> List[dict]:
+    msgs: List[dict] = []
+    if system_prompt:
+        msgs.append({"role": "system", "content": system_prompt})
+    msgs.append({"role": "user", "content": user_text})
+    return msgs
+
+
+def encode_image_to_data_url(image_bytes: bytes, content_type: str) -> str:
+    # Default to png if unknown
+    ct = content_type or "image/png"
+    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    return f"data:{ct};base64,{b64}"
+
+
+def friendly_small_talk(prompt: str) -> str:
+    return GREET_AR if is_arabic(prompt) else GREET_EN
+
+
+def extract_fields(text: str) -> tuple[Optional[float], List[dict]]:
+    """
+    (Optional) Try to extract confidence and trade ideas if the model returned
+    structured hints. Safe to be no-op if plain text.
+    """
+    # Very light heuristic — you can upgrade to JSON schema prompting in system_prompt.py
+    conf = None
+    ideas: List[dict] = []
+    m = re.search(r"confidence[:\s]+(\d{1,3})(?:%?)", text, re.I)
+    if m:
+        try:
+            conf = float(m.group(1))
+        except Exception:
+            pass
+    return conf, ideas
+
+
+# ------------------------------------------------------------------------------
+# System prompts
+# ------------------------------------------------------------------------------
+def load_system_prompts() -> tuple[Optional[str], Optional[str]]:
+    """Load Arabic/English prompts if system_prompt.py present, else None."""
     try:
-        messages = [
-            {
-                "role": "system",
-                "content": GOLD_TRADING_SYSTEM_PROMPT
-            }
-        ]
-        
-        user_content = [
-            {
-                "type": "text",
-                "text": f"Analyze the following for gold trading opportunities: {prompt}"
-            }
-        ]
-        
-        if image_url:
-            user_content.append({
-                "type": "image_url",
-                "image_url": {
-                    "url": image_url,
-                    "detail": "auto"
-                }
-            })
-        
-        messages.append({
-            "role": "user",
-            "content": user_content
-        })
-        
-        completion = client.chat.completions.create(
-            model=model,
-            max_tokens=max_tokens,
-            messages=messages,
-            temperature=0.3,  # Lower temperature for more consistent trading analysis
-            store=store
-        )
-        
-        response_text = completion.choices[0].message.content
-        
-        # Extract confidence score and trade ideas (basic parsing)
-        confidence_score = extract_confidence_score(response_text)
-        trade_ideas = extract_trade_ideas(response_text)
-        
-        return {
-            "response": response_text,
-            "confidence_score": confidence_score,
-            "trade_ideas": trade_ideas
-        }
-        
-    except Exception as e:
-        logger.error(f"OpenAI API error: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Analysis service error: {str(e)}"
-        )
+        import importlib.util, sys
+        sp_path = os.path.join(os.getcwd(), "system_prompt.py")
+        if not os.path.exists(sp_path):
+            # Also try current module dir (e.g., when deployed)
+            sp_path = os.path.join(os.path.dirname(__file__), "system_prompt.py")
+        if not os.path.exists(sp_path):
+            return (None, None)
+        spec = importlib.util.spec_from_file_location("system_prompt", sp_path)
+        sp = importlib.util.module_from_spec(spec)  # type: ignore
+        assert spec is not None and spec.loader is not None
+        spec.loader.exec_module(sp)  # type: ignore
+        # Expect variables like System_prompt_1/2; keep flexible:
+        sys_en = getattr(sp, "System_prompt_1", None)
+        sys_ar = getattr(sp, "System_prompt_2", None)
+        return (sys_en, sys_ar)
+    except Exception:
+        return (None, None)
 
-def extract_confidence_score(text: str) -> Optional[int]:
-    """Extract confidence score from response text"""
-    import re
-    confidence_match = re.search(r'[Cc]onfidence[:\s]+(\d+)', text)
-    if confidence_match:
-        return int(confidence_match.group(1))
-    
-    # Look for High/Med/Low confidence
-    if 'High' in text and 'onfidence' in text:
-        return 85
-    elif 'Med' in text and 'onfidence' in text:
-        return 65
-    elif 'Low' in text and 'onfidence' in text:
-        return 35
-    
-    return None
 
-def extract_trade_ideas(text: str) -> List[dict]:
-    """Extract structured trade ideas from response"""
-    trade_ideas = []
-    
-    # Basic pattern matching for trade setups
-    import re
-    
-    # Look for entry/stop/target patterns
-    trade_patterns = re.finditer(
-        r'(Long|Short|Buy|Sell)\s+.*?(?:Entry[:\s]+([0-9.]+))?.*?(?:Stop[:\s]+([0-9.]+))?.*?(?:Target[:\s]+([0-9.]+))?',
-        text,
-        re.IGNORECASE | re.DOTALL
-    )
-    
-    for match in trade_patterns:
-        direction = match.group(1).upper()
-        entry = match.group(2)
-        stop = match.group(3)
-        target = match.group(4)
-        
-        if entry and stop and target:
-            try:
-                trade_idea = {
-                    "direction": "LONG" if direction in ["LONG", "BUY"] else "SHORT",
-                    "entry": float(entry),
-                    "stop": float(stop),
-                    "target": float(target),
-                    "risk_reward": round(abs(float(target) - float(entry)) / abs(float(entry) - float(stop)), 2)
-                }
-                trade_ideas.append(trade_idea)
-            except (ValueError, ZeroDivisionError):
-                continue
-    
-    return trade_ideas
+SYSTEM_PROMPT_EN, SYSTEM_PROMPT_AR = load_system_prompts()
 
-# API Endpoints
-@app.get("/", response_model=dict)
-async def root():
-    """API information endpoint"""
+
+# ------------------------------------------------------------------------------
+# Routes
+# ------------------------------------------------------------------------------
+@app.get("/health")
+async def health():
+    """Lightweight health check; probes OpenAI key presence and minimal request."""
+    ok = bool(OPENAI_API_KEY and OpenAI)
+    latency_ms = None
+    err = None
+
+    if ok:
+        try:
+            global client
+            if client is None:
+                client = OpenAI(api_key=OPENAI_API_KEY)
+            t0 = time.time()
+            # super tiny probe (avoid heavy usage)
+            client.chat.completions.create(
+                model=MODEL_NAME,
+                messages=[{"role": "user", "content": "ok"}],
+                max_tokens=1,
+                temperature=0,
+                timeout=10,  # type: ignore (supported in >=1.0)
+            )
+            latency_ms = int((time.time() - t0) * 1000)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            ok = False
+
     return {
-        "service": "Gold Trading Assistant API",
-        "version": "2.0.0",
-        "powered_by": "OpenAI",
-        "status": "operational",
-        "documentation": "/docs" if os.getenv("ENVIRONMENT") != "production" else "Contact admin for docs"
+        "name": APP_NAME,
+        "version": APP_VERSION,
+        "time": now_iso(),
+        "api_connection": "healthy" if ok else "unavailable",
+        "latency_ms": latency_ms,
+        "error": err,
+        "environment": ENVIRONMENT,
     }
 
-@app.get("/health", response_model=HealthResponse)
-async def health_check():
-    """Enhanced health check with OpenAI API connectivity test"""
-    try:
-        start_time = time.time()
-        
-        # Test OpenAI connection
-        test_response = client.chat.completions.create(
-            model=os.getenv("MODEL_NAME", "gpt-4o-mini"),
-            messages=[{"role": "user", "content": "ping"}],
-            max_tokens=5
-        )
-        
-        api_latency = round((time.time() - start_time) * 1000, 2)
-        
-        return HealthResponse(
-            status="healthy",
-            timestamp=datetime.utcnow().isoformat(),
-            api_connection=f"ok ({api_latency}ms)",
-            uptime=f"{time.time() - app.state.start_time:.0f}s" if hasattr(app.state, 'start_time') else None
-        )
-        
-    except Exception as e:
-        logger.error(f"Health check failed: {e}")
-        return HealthResponse(
-            status="unhealthy",
-            timestamp=datetime.utcnow().isoformat(),
-            api_connection=f"error: {str(e)}"
-        )
 
 @app.post("/trading/text-analysis", response_model=TradingResponse)
-async def text_analysis(
-    request: TextAnalysisRequest,
-    authenticated: bool = Depends(verify_api_key)
-):
-    """Professional gold trading text analysis"""
-    try:
-        logger.info(f"Text analysis request: {request.analysis_type}")
-        
-        # Enhance prompt based on analysis type
-        enhanced_prompt = enhance_prompt_by_type(request.prompt, request.analysis_type)
-        
-        result = get_gold_trading_analysis(
-            prompt=enhanced_prompt,
-            max_tokens=request.max_tokens,
-            model=request.model,
-            store=request.store
-        )
-        
-        return TradingResponse(
-            success=True,
-            response=result["response"],
-            analysis_type=request.analysis_type,
-            timestamp=datetime.utcnow().isoformat(),
-            confidence_score=result["confidence_score"],
-            trade_ideas=result["trade_ideas"]
-        )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Text analysis error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def text_analysis(req: TextAnalysisRequest, _: None = Depends(require_auth)):
+    prompt = (req.prompt or "").strip()
 
-@app.post("/trading/chart-analysis", response_model=TradingResponse)
-async def chart_analysis(
-    request: ChartAnalysisRequest,
-    authenticated: bool = Depends(verify_api_key)
-):
-    """Professional gold chart pattern analysis"""
-    try:
-        logger.info("Chart analysis request with image URL")
-        
-        result = get_gold_trading_analysis(
-            prompt=request.prompt,
-            image_url=request.image_url,
-            max_tokens=request.max_tokens,
-            model=request.model,
-            store=request.store
-        )
-        
+    # Friendly greeting path for short small-talk (fast, no OpenAI call)
+    if len(prompt) < 5:
         return TradingResponse(
             success=True,
-            response=result["response"],
-            analysis_type="chart",
-            timestamp=datetime.utcnow().isoformat(),
-            confidence_score=result["confidence_score"],
-            trade_ideas=result["trade_ideas"]
+            response=friendly_small_talk(prompt),
+            analysis_type=req.analysis_type or "general",
+            confidence_score=None,
+            trade_ideas=[],
+            error=None,
         )
-        
-    except HTTPException:
-        raise
+
+    # Choose system prompt by language if present
+    system_prompt = SYSTEM_PROMPT_AR if is_arabic(prompt) and SYSTEM_PROMPT_AR else SYSTEM_PROMPT_EN
+
+    if not OPENAI_API_KEY or not OpenAI:
+        raise HTTPException(status_code=500, detail="OpenAI not configured")
+
+    try:
+        global client
+        if client is None:
+            client = OpenAI(api_key=OPENAI_API_KEY)
+
+        messages = build_messages(system_prompt, prompt)
+
+        completion = client.chat.completions.create(
+            model=req.model or MODEL_NAME,
+            messages=messages,
+            max_tokens=req.max_tokens or 1500,
+            temperature=0.4,
+            timeout=60,  # type: ignore
+        )
+        text = completion.choices[0].message.content or ""
+        conf, ideas = extract_fields(text)
+
+        return TradingResponse(
+            success=True,
+            response=text,
+            analysis_type=req.analysis_type or "general",
+            confidence_score=conf,
+            trade_ideas=ideas,
+            error=None,
+        )
     except Exception as e:
-        logger.error(f"Chart analysis error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        return TradingResponse(
+            success=False,
+            response="Failed to analyze text",
+            analysis_type=req.analysis_type or "general",
+            confidence_score=None,
+            trade_ideas=[],
+            error=f"{type(e).__name__}: {e}",
+        )
+
 
 @app.post("/trading/chart-upload", response_model=TradingResponse)
-async def chart_upload_analysis(
-    prompt: str = Form(..., min_length=5),
-    max_tokens: int = Form(default=1500, ge=100, le=4000),
-    model: str = Form(default="gpt-4o-mini"),
-    store: bool = Form(default=False),
+async def chart_upload(
     image: UploadFile = File(...),
-    authenticated: bool = Depends(verify_api_key)
+    prompt: Optional[str] = Form(""),
+    model: Optional[str] = Form(None),
+    max_tokens: Optional[int] = Form(1500),
+    store: Optional[bool] = Form(True),
+    _: None = Depends(require_auth),
 ):
-    """Chart analysis with file upload"""
+    # Validate content type and size
+    if not image.content_type or not image.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="File must be an image")
+
+    # Read bytes and enforce 10MB limit robustly
+    image_bytes = await image.read()
+    if len(image_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Image too large (max 10MB)")
+
+    # If user typed nothing, provide a reasonable default prompt
+    prompt = (prompt or "").strip()
+    if not prompt:
+        prompt = "Analyze this chart and explain trend, key levels, and a possible trade plan."
+
+    if not OPENAI_API_KEY or not OpenAI:
+        raise HTTPException(status_code=500, detail="OpenAI not configured")
+
     try:
-        # Validate image
-        if not image.content_type.startswith('image/'):
-            raise HTTPException(status_code=400, detail="File must be an image")
-        
-        # Size limit (10MB)
-        if image.size > 10 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="Image too large (max 10MB)")
-        
-        # Process image
-        image_data = await image.read()
-        image_url = encode_image_to_base64(image_data, image.content_type)
-        
-        logger.info("Chart analysis request with uploaded image")
-        
-        result = get_gold_trading_analysis(
-            prompt=prompt,
-            image_url=image_url,
-            max_tokens=max_tokens,
-            model=model,
-            store=store
+        global client
+        if client is None:
+            client = OpenAI(api_key=OPENAI_API_KEY)
+
+        system_prompt = SYSTEM_PROMPT_AR if is_arabic(prompt) and SYSTEM_PROMPT_AR else SYSTEM_PROMPT_EN
+
+        data_url = encode_image_to_data_url(image_bytes, image.content_type or "image/png")
+
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        })
+
+        completion = client.chat.completions.create(
+            model=model or MODEL_NAME,
+            messages=messages,
+            max_tokens=max_tokens or 1500,
+            temperature=0.4,
+            timeout=90,  # type: ignore
         )
-        
+        text = completion.choices[0].message.content or ""
+        conf, ideas = extract_fields(text)
+
         return TradingResponse(
             success=True,
-            response=result["response"],
-            analysis_type="chart_upload",
-            timestamp=datetime.utcnow().isoformat(),
-            confidence_score=result["confidence_score"],
-            trade_ideas=result["trade_ideas"]
+            response=text,
+            analysis_type="chart",
+            confidence_score=conf,
+            trade_ideas=ideas,
+            error=None,
         )
-        
-    except HTTPException:
-        raise
     except Exception as e:
-        logger.error(f"Chart upload analysis error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.post("/trading/news-analysis", response_model=TradingResponse)
-async def news_analysis(
-    request: NewsAnalysisRequest,
-    authenticated: bool = Depends(verify_api_key)
-):
-    """Real-time news impact analysis for gold trading"""
-    try:
-        logger.info("News analysis request")
-        
-        news_prompt = f"""
-        NEWS ANALYSIS REQUEST:
-        Headline: {request.news_headline}
-        Market Context: {request.market_context or "Current gold market conditions"}
-        
-        Please provide:
-        1. Immediate market impact assessment (Bullish/Bearish/Neutral for gold)
-        2. Specific trade recommendations with entry/stop/target levels
-        3. Risk factors and execution considerations
-        4. Time horizon for the trade setup
-        """
-        
-        result = get_gold_trading_analysis(
-            prompt=news_prompt,
-            max_tokens=request.max_tokens,
-            model=request.model,
-            store=request.store
-        )
-        
         return TradingResponse(
-            success=True,
-            response=result["response"],
-            analysis_type="news",
-            timestamp=datetime.utcnow().isoformat(),
-            confidence_score=result["confidence_score"],
-            trade_ideas=result["trade_ideas"]
+            success=False,
+            response="Failed to analyze image",
+            analysis_type="chart",
+            confidence_score=None,
+            trade_ideas=[],
+            error=f"{type(e).__name__}: {e}",
         )
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"News analysis error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-# Simple endpoints for quick trading analysis
-@app.post("/trading/quick", response_model=TradingResponse)
-async def quick_trading_analysis(
-    prompt: str = Form(...),
-    authenticated: bool = Depends(verify_api_key)
-):
-    """Quick trading analysis endpoint"""
-    try:
-        result = get_gold_trading_analysis(
-            prompt=prompt,
-            max_tokens=800,
-            model="gpt-4o-mini",
-            store=True
-        )
-        
-        return TradingResponse(
-            success=True,
-            response=result["response"],
-            analysis_type="quick",
-            timestamp=datetime.utcnow().isoformat(),
-            confidence_score=result["confidence_score"],
-            trade_ideas=result["trade_ideas"]
-        )
-        
-    except Exception as e:
-        logger.error(f"Quick analysis error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-def enhance_prompt_by_type(prompt: str, analysis_type: str) -> str:
-    """Enhance prompt based on analysis type"""
-    enhancements = {
-        "technical": "Focus on technical analysis, chart patterns, and indicator signals. ",
-        "news": "Analyze this from a fundamental/news perspective and market impact. ",
-        "risk": "Emphasize risk management, position sizing, and potential downsides. ",
-        "pattern": "Focus specifically on chart pattern recognition and breakout scenarios. "
+@app.get("/")
+async def root():
+    return {
+        "name": APP_NAME,
+        "version": APP_VERSION,
+        "time": now_iso(),
+        "docs": "/docs",
+        "health": "/health",
     }
-    
-    return enhancements.get(analysis_type, "") + prompt
 
-# Error handlers
-@app.exception_handler(HTTPException)
-async def http_exception_handler(request, exc):
-    logger.warning(f"HTTP exception: {exc.status_code} - {exc.detail}")
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={
-            "success": False,
-            "error": exc.detail,
-            "timestamp": datetime.utcnow().isoformat()
-        }
-    )
 
-@app.exception_handler(Exception)
-async def general_exception_handler(request, exc):
-    logger.error(f"Unexpected error: {exc}")
-    return JSONResponse(
-        status_code=500,
-        content={
-            "success": False,
-            "error": "Internal server error",
-            "timestamp": datetime.utcnow().isoformat()
-        }
-    )
-
-# Application startup
+# ------------------------------------------------------------------------------
+# Startup log
+# ------------------------------------------------------------------------------
 @app.on_event("startup")
-async def startup_event():
+async def on_startup():
     app.state.start_time = time.time()
-    logger.info("Gold Trading API started successfully with OpenAI")
+    if not OPENAI_API_KEY:
+        print("[WARN] OPENAI_API_KEY not set — endpoints will 500 if invoked.")
+    print(f"[STARTED] {APP_NAME} v{APP_VERSION} at {now_iso()} (env={ENVIRONMENT})")
 
+
+# ------------------------------------------------------------------------------
+# Local run
+# ------------------------------------------------------------------------------
 if __name__ == "__main__":
+    import uvicorn
     uvicorn.run(
-        "api:app",
+        app,  # run the object directly (safe if file/module name changes)
         host=os.getenv("HOST", "0.0.0.0"),
-        port=int(os.getenv("PORT", 8000)),
-        reload=os.getenv("ENVIRONMENT") != "production",
-        log_level=os.getenv("LOG_LEVEL", "info"),
-        workers=int(os.getenv("WORKERS", 1)) if os.getenv("ENVIRONMENT") == "production" else 1
+        port=int(os.getenv("PORT", "8000")),
+        reload=(ENVIRONMENT != "production"),
+        log_level=LOG_LEVEL,
+        workers=int(os.getenv("WORKERS", "1")) if ENVIRONMENT == "production" else 1,
     )
