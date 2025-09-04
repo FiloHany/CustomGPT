@@ -1,0 +1,53 @@
+# Core
+pandas
+matplotlib
+seaborn
+scipy
+
+# Trading Data APIs
+MetaTrader5
+yfinance
+ccxt    # for fallback market data sources
+
+# Technical Indicators
+ta
+pandas-ta
+
+# Machine Learning / Pattern Detection
+scikit-learn
+#torch
+#torchvision
+transformers
+
+# NLP for Fundamentals
+nltk
+spacy
+finnhub-python
+newsapi-python
+
+# Utils & Logging
+requests
+openpyxl
+pyyaml
+loguru
+
+# Backtesting
+backtrader
+vectorbt
+
+# Testing
+pytest
+
+# OPENAI
+openai
+
+# ENV
+python-dotenv
+
+# API
+uvicorn
+fastapi
+python-multipart
+
+# UI
+streamlit
